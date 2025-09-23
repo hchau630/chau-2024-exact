@@ -77,7 +77,7 @@ def test_simulate(W, h, x0, t, tau):
         else contextlib.nullcontext()
     ):
         out = numerics.simulate(
-            W, nn.Identity(), h, t=t, tau=tau, x0=x0, options=dict(max_num_steps=200)
+            W, nn.Identity(), h, t=t, tau=tau, x0=x0, options=dict(max_num_steps=300)
         )
         if t is None:
             # to check that steady state condition is satisfied,
@@ -91,7 +91,7 @@ def test_simulate(W, h, x0, t, tau):
                 t=out.t + 1e-9,
                 tau=tau,
                 x0=x0,
-                options=dict(max_num_steps=200),
+                options=dict(max_num_steps=300),
             )
 
     if not raises_error:

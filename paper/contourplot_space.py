@@ -169,11 +169,11 @@ def response(
         )  # (1, 1, 2, 1)
         x["dh"] = torch.stack([dh, torch.zeros_like(dh)], dim=-1)  # (2, N + 1, 2)
 
-    # I found out that my code for computing K0 on single-precision tensors can
-    # sometimes return NaN values on valid inputs. But the double-precision routines
-    # seem to work fine. So we convert everything to double-precision.
-    model.double()
-    x = x.double()
+    # # I found out that my code for computing K0 on single-precision tensors can
+    # # sometimes return NaN values on valid inputs. But the double-precision routines
+    # # seem to work fine. So we convert everything to double-precision.
+    # model.double()
+    # x = x.double()
 
     with torch.inference_mode():
         out = model(
@@ -183,7 +183,7 @@ def response(
     if ori:
         dr = dr[..., 1] - dr[..., 0]  # (*, 2, N + 1)
 
-    return is_stable.numpy(), dr[..., 1:].numpy()  # (*,), (*, 2, N)
+    return is_stable.numpy(), dr[..., 1:].double().numpy()  # (*,), (*, 2, N)
 
 
 def fit_decay(d, r, y):
