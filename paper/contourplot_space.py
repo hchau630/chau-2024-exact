@@ -1,5 +1,6 @@
 import argparse
 import sys
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -7,11 +8,14 @@ from numpy.typing import ArrayLike
 import torch
 import matplotlib.pyplot as plt
 
-from niarb import nn
+from niarb import nn, neurons, exceptions
 from niarb.nn.modules.frame import ParameterFrame
 from niarb.zero_crossing import find_root, find_n_crossings
 from niarb.tensors import periodic
 from mpl_config import GREY, GRID_WIDTH, get_sizes, get_cbar_configs, set_rcParams
+
+logger = logging.getLogger(__name__)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def sample_W(x, y, w00=None, rho=1.0, scale=5.0, ori=False):
@@ -83,6 +87,7 @@ def response(
     r: ArrayLike,
     tau_i: float,
     ori: bool,
+    gaussian: bool,
     stability_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
@@ -131,55 +136,102 @@ def response(
 
     W[..., :, 1] = -W[..., :, 1]  # could also just take abs()
 
+    cell_types = ["PYR", "PV"]
     model = nn.V1(
         ["cell_type", "space"] + (["ori"] if ori else []),
-        cell_types=["PYR", "PV"],
+        cell_types=cell_types,
         init_stable=False,
         sigma_symmetry=symmetry,
-        batch_shape=shape,
+        batch_shape=(() if gaussian else shape),
         tau=[1.0, tau_i],
-    )
-    model.load_state_dict({"gW": W, "sigma": sigma, "kappa": kappa}, strict=False)
-
-    is_stable = model.spectral_summary(kind="J").abscissa < 0
-    if stability_only:
-        return is_stable.numpy(), None
-
-    space = torch.tensor(np.r_[0, r], dtype=torch.float)  # (N + 1,)
-    space = torch.stack(
-        [space, *([torch.zeros_like(space)] * (d - 1))], dim=-1
-    )  # (N + 1, d)
-    dh = torch.zeros((2, space.shape[0]))  # (2, N + 1,)
-    dh[0, 0] = 1.0
-
-    # Note that dV does not matter since we are only interested in the response shape
-    x = ParameterFrame(
-        {
-            "cell_type": torch.tensor([[0], [1]]),  # (2, 1)
-            "space": space[None, ...],  # (1, N + 1, d)
-            "dV": torch.tensor([[1.0]]),  # (1, 1)
-            "dh": dh,  # (2, N + 1)
+        space_strength_kernel=("Gaussian" if gaussian else None),
+        mode=("numerical" if gaussian else "analytical"),
+        simulation_kwargs={
+            "options": {"max_num_steps": 1000},
+            "max_dxdt": 1000.0,
+            "max_t": 250.0,
+            "dx_rtol": 1e-5,
         },
-        ndim=2,
-    )  # (2, N + 1)
-    if ori:
-        x = x.unsqueeze(-1)  # (2, N + 1, 1)
-        x["ori"] = periodic.tensor(
-            [[[[0.0], [90.0]]]], extents=[(-90.0, 90.0)]
-        )  # (1, 1, 2, 1)
-        x["dh"] = torch.stack([dh, torch.zeros_like(dh)], dim=-1)  # (2, N + 1, 2)
+    )
+    if gaussian:
+        x = neurons.as_grid(
+            n=len(cell_types),
+            N_space=(2 * len(r),) * d,  # assume r excludes 0 and is regularly spaced
+            N_ori=(10 if ori else 0),
+            cell_types=cell_types,
+            space_extent=(2 * r.max(),) * d,
+        )  # (2, N1, ..., Nd) or (2, N1, ..., Nd, N_ori)
+        dh = torch.zeros(x.shape)  # (2, N1, ..., Nd) or (2, N1, ..., Nd, N_ori)
+        dh[(0,) + (len(r),) * d + ((5,) if ori else ())] = 10.0
+        x["dh"] = dh
+        x = x.to(device)
 
-    # # I found out that my code for computing K0 on single-precision tensors can
-    # # sometimes return NaN values on valid inputs. But the double-precision routines
-    # # seem to work fine. So we convert everything to double-precision.
-    # model.double()
-    # x = x.double()
+        dr = torch.zeros((*shape, *x.shape), device=device)
+        is_stable = torch.zeros(shape, dtype=torch.bool, device=device)
+        for idx in np.ndindex(shape):
+            print(idx)
+            model.load_state_dict(
+                {"gW": W[idx], "sigma": sigma[idx], "kappa": kappa[idx]}, strict=False
+            )
+            model.to(device)
+            try:
+                with torch.inference_mode():
+                    out = model(
+                        x, ndim=x.ndim, to_dataframe=False
+                    )  # (2, N1, ..., Nd) or (2, N1, ..., Nd, N_ori)
+            except exceptions.SimulationError as err:
+                logger.debug(err)
+                dr[idx] = torch.nan
+            else:
+                dr[idx] = out["dr"]
+                is_stable[idx] = True
 
-    with torch.inference_mode():
-        out = model(
-            x, ndim=x.ndim, check_circulant=False, to_dataframe=False
-        )  # (*, 2, N + 1) or (*, 2, N + 1, 2)
-    dr = out["dr"]  # (*, 2, N + 1) or (*, 2, N + 1, 2)
+        idx = (...,) + (len(r),) * (d - 1) + (slice(None, len(r) + 1),)
+        dims = (-1,)
+        if ori:
+            idx = idx + ([0, 5],)
+            dims = (-2,) + dims
+        dr = dr[idx].flip(dims=dims)  # (*, 2, N + 1) or (*, 2, N + 1, 2)
+
+        is_stable, dr = is_stable.cpu(), dr.cpu()
+
+    else:
+        model.load_state_dict({"gW": W, "sigma": sigma, "kappa": kappa}, strict=False)
+
+        is_stable = model.spectral_summary(kind="J").abscissa < 0
+        if stability_only:
+            return is_stable.numpy(), None
+
+        space = torch.tensor(np.r_[0, r], dtype=torch.float)  # (N + 1,)
+        space = torch.stack(
+            [space, *([torch.zeros_like(space)] * (d - 1))], dim=-1
+        )  # (N + 1, d)
+        dh = torch.zeros((2, space.shape[0]))  # (2, N + 1,)
+        dh[0, 0] = 1.0
+
+        # Note that dV does not matter since we are only interested in the response shape
+        x = ParameterFrame(
+            {
+                "cell_type": torch.tensor([[0], [1]]),  # (2, 1)
+                "space": space[None, ...],  # (1, N + 1, d)
+                "dV": torch.tensor([[1.0]]),  # (1, 1)
+                "dh": dh,  # (2, N + 1)
+            },
+            ndim=2,
+        )  # (2, N + 1)
+        if ori:
+            x = x.unsqueeze(-1)  # (2, N + 1, 1)
+            x["ori"] = periodic.tensor(
+                [[[[0.0], [90.0]]]], extents=[(-90.0, 90.0)]
+            )  # (1, 1, 2, 1)
+            x["dh"] = torch.stack([dh, torch.zeros_like(dh)], dim=-1)  # (2, N + 1, 2)
+
+        with torch.inference_mode():
+            out = model(
+                x, ndim=x.ndim, check_circulant=False, to_dataframe=False
+            )  # (*, 2, N + 1) or (*, 2, N + 1, 2)
+        dr = out["dr"]  # (*, 2, N + 1) or (*, 2, N + 1, 2)
+
     if ori:
         dr = dr[..., 1] - dr[..., 0]  # (*, 2, N + 1)
 
@@ -250,7 +302,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "mode",
-        choices={"E", "EI", "r0", "r1", "rmin", "rEI", "decay", "dr0dg", "dr1dw11"},
+        choices={
+            "nearby_E",
+            "E",
+            "EI",
+            "r0",
+            "r1",
+            "rmin",
+            "rEI",
+            "decay",
+            "dr0dg",
+            "dr1dw11",
+        },
     )
     parser.add_argument("--numerical", "--num", dest="numerical", action="store_true")
     parser.add_argument("-x", type=float, nargs=2, default=(-5, 2.5))
@@ -258,6 +321,7 @@ def main():
     parser.add_argument("-d", type=int, default=2)
     parser.add_argument("-N", type=int, default=500)
     parser.add_argument("--ori", action="store_true")
+    parser.add_argument("--gaussian", "-g", action="store_true")
     parser.add_argument("--w00", type=float)
     parser.add_argument("--rho", type=float, nargs="+", default=[1.0])
     parser.add_argument("--dg", type=float, default=1e-5)
@@ -280,6 +344,9 @@ def main():
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
 
+    logging.basicConfig(level=logging.DEBUG)
+    logging.getLogger("matplotlib").setLevel(logging.INFO)
+
     rho0 = args.rho[0]
     x = np.linspace(*args.x, args.N)
     y = np.linspace(*args.y, args.N)
@@ -294,7 +361,9 @@ def main():
         # first compute perturbation response
         sigma = np.array([[s0, s1]])
         r = np.linspace(0, args.rmax, args.rN + 1)[1:]
-        is_stable, _dr = response(args.d, W, sigma, r, args.tau_i, args.ori)
+        is_stable, _dr = response(
+            args.d, W, sigma, r, args.tau_i, args.ori, args.gaussian
+        )
         drE, drI = _dr[..., 0, :], _dr[..., 1, :]
 
         xrE1, xrE2 = find_n_crossings(r, drE, n=2)
@@ -324,7 +393,9 @@ def main():
     ax = fig.add_axes(rect)
 
     # plot the phase diagram
-    if args.mode == "E":
+    if args.mode == "nearby_E":
+        ax.contourf(x, y, drE[..., 0], levels=[-1e10, 0, 1e10], colors=["blue", "red"])
+    elif args.mode == "E":
         plot_E_phase_diagram(x, y, xrE1, xrE2, ax)
     elif args.mode == "EI":
         plot_EI_phase_diagram(x, y, xrE1, xrE2, xrI1, xrI2, ax)
@@ -361,7 +432,9 @@ def main():
         elif args.mode == "dr0dg":
             gW = W * (1 + args.dg)
             if args.numerical:
-                gdr = response(args.d, gW, sigma, r, args.tau_i, args.ori)[1]
+                gdr = response(
+                    args.d, gW, sigma, r, args.tau_i, args.ori, args.gaussian
+                )[1]
                 gxrE1 = find_n_crossings(r, gdr[..., 0, :])[0] / s
             else:
                 gl0, gl1 = eigvals2x2(gW, rho0)
@@ -373,7 +446,9 @@ def main():
             W_ = W.copy()
             W_[..., 1, 1] = W_[..., 1, 1] * (1 + args.dg)
             if args.numerical:
-                dr_ = response(args.d, W_, sigma, r, args.tau_i, args.ori)[1]
+                dr_ = response(
+                    args.d, W_, sigma, r, args.tau_i, args.ori, args.gaussian
+                )[1]
                 xrE1_, xrE2_ = find_n_crossings(r, dr_[..., 0, :], n=2)
                 xrE1_, xrE2_ = xrE1_ / s, xrE2_ / s
             else:
@@ -417,7 +492,14 @@ def main():
                 sigma = np.array([[s0, s1]])
                 r = np.linspace(0, args.rmax, args.rN + 1)[1:]
                 is_stable, _ = response(
-                    args.d, W, sigma, r, args.tau_i, args.ori, stability_only=True
+                    args.d,
+                    W,
+                    sigma,
+                    r,
+                    args.tau_i,
+                    args.ori,
+                    args.gaussian,
+                    stability_only=True,
                 )
             else:
                 l0, l1 = eigvals2x2(W, rhoi)

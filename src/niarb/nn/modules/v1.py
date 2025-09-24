@@ -691,15 +691,17 @@ class V1(torch.nn.Module):
         # define model kernels
         if isinstance(space_strength_kernel, str):
             space_strength_kernel = getattr(nn, space_strength_kernel)
-            assert isinstance(space_strength_kernel, Kernel)
+
+        if space_strength_kernel is not None and not issubclass(
+            space_strength_kernel, Kernel
+        ):
+            raise TypeError("space_strength_kernel must be a Kernel subclass or None.")
 
         has_ct = "cell_type" in self.variables
 
         space_prob_kernel = prob_kernel.get("space", 1)
+        sqrtS = nn.Matrix(self.sqrtS, "cell_type") if has_ct else nn.Scalar(self.sqrtS)
         if space_strength_kernel is None:
-            sqrtS = (
-                nn.Matrix(self.sqrtS, "cell_type") if has_ct else nn.Scalar(self.sqrtS)
-            )
             if autapse:
                 k = nn.AutapsedLaplace(
                     sqrtS, ["space", "space_dV"], normalize="integral"
@@ -725,10 +727,11 @@ class V1(torch.nn.Module):
                 space_product_kernel = k
                 space_strength_kernel = space_product_kernel / space_prob_kernel
         else:
+            space_strength_kernel = space_strength_kernel(
+                sqrtS, "space", normalize="integral"
+            )
             space_product_kernel = space_strength_kernel * space_prob_kernel
 
-        # actually I think it's fine to just pass self.kappa instead of self.kappa_
-        # since Tensors are passed by reference
         kappa_kernel = (
             nn.Matrix(self.kappa_, "cell_type") if has_ct else nn.Scalar(self.kappa_)
         )
@@ -1184,7 +1187,7 @@ class V1(torch.nn.Module):
                 with random.set_seed(self.seed):
                     W = weights.sparsify(W, mean_p=mean_p, **self.sparsify_kwargs)
                 logger.debug(
-                    f"{W.count_nonzero().item()}/{W.numel()} = {W.count_nonzero().item()/W.numel()} "
+                    f"{W.count_nonzero().item()}/{W.numel()} = {W.count_nonzero().item() / W.numel()} "
                     "fraction of connected neurons"
                 )
 

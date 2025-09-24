@@ -159,7 +159,9 @@ def odeint_ss(
         if logger.isEnabledFor(logging.DEBUG):
             # prevent unnecessary GPU-CPU sync which may impact performance
             # by only executing the debug statement if DEBUG level is enabled
-            logger.debug(f"{dxdt.mean().item()}, {x.mean().item()}, {t.item()}")
+            logger.debug(
+                f"{dxdt.mean().item()}, {x.mean().item()}, {x.max().item()}, {x.min().item()}, {t.item()}"
+            )
 
         has_exceeded_max_t |= exceeded_max_t
         has_exceeded_max_dxdt |= exceeded_max_dxdt
