@@ -1,6 +1,7 @@
 import argparse
 import sys
 import math
+import logging
 
 import torch
 import pandas as pd
@@ -25,6 +26,8 @@ def forward(
     tau_i=0.5,
     rtol=1e-5,
     maxiter=100,
+    max_t=100.0,
+    space_extent=1000.0,
     output="response",
     **kwargs,
 ):
@@ -37,6 +40,7 @@ def forward(
         raise ValueError("N_ori must be even.")
 
     sigma = torch.as_tensor(sigma).reshape(2, 2)
+    print(sigma)
     d = len(N_space)
 
     x = neurons.as_grid(
@@ -45,7 +49,7 @@ def forward(
         N_ori=N_ori,
         N_osi=N_osi,
         cell_types=["PYR", "PV"],
-        space_extent=(1000,) * d,
+        space_extent=(space_extent,) * d,
     )
 
     variables = ["cell_type"]
@@ -72,7 +76,11 @@ def forward(
         kappa_optim=False,
         tau=[1.0, tau_i],
         mode=mode,
-        simulation_kwargs={"dx_rtol": rtol, "options": {"max_num_steps": maxiter}},
+        simulation_kwargs={
+            "dx_rtol": rtol,
+            "max_t": max_t,
+            "options": {"max_num_steps": maxiter},
+        },
         **kwargs,
     )
 
@@ -237,7 +245,7 @@ def plot_space_response(
         ax=ax,
     )
     ax.axhline(0, color="grey", ls="--")
-    viz.remove_legend_subtitles(ax, [3, 2], bbox_to_anchor=(1, 1))
+    # viz.remove_legend_subtitles(ax, [3, 2], bbox_to_anchor=(1, 1))
 
     return fig
 
@@ -437,10 +445,78 @@ def plot_eigvals(
     return fig
 
 
+def plot_gaussian_space_response(
+    Ws,
+    sigma=(40, 40),
+    kappa=(0.2, 0.1, 0.1, 0.0),
+    N_space=(),
+    N_ori=0,
+    N_osi=0,
+    dh=1.0,
+    scale=1.0,
+    rlim=(30, 300),
+    cell_type="PYR",
+    **kwargs,
+):
+    if len(sigma) != 2:
+        raise ValueError("sigma must be a tuple of length 2.")
+
+    # sigma = (*sigma, *sigma)
+    sigma = (sigma[0], sigma[0], sigma[1], sigma[1])
+    kappa = torch.tensor(kappa).reshape(2, 2)
+
+    dfs = {}
+    for W in Ws:
+        category = "-".join([f"{Wij:g}" for Wij in W.reshape(-1).abs().tolist()])
+        df = forward(
+            W,
+            sigma,
+            kappa,
+            N_space,
+            N_ori,
+            N_osi,
+            dh * scale,
+            "numerical",
+            space_strength_kernel="Gaussian",
+            **kwargs,
+        )
+        df["dr"] = df["dr"] / scale
+
+        query = f"cell_type == '{cell_type}' and dh == 0"
+        dfs[category] = df.query(query).reset_index(drop=True)
+
+    df = pd.concat(dfs, names=["category"]).reset_index([0])
+    df = df.query(f"distance >= {rlim[0]} and distance < {rlim[1]}")
+    df = df.reset_index(drop=True)
+
+    mapping = {
+        "distance": "Distance (μm)",
+        "dr": "Response",
+    }
+    lineplot = viz.mapped(sns.lineplot, mapping)
+
+    figsize, rect = get_sizes(1, 1.6, 1, 1)
+    fig = plt.figure(figsize=figsize)
+    ax = fig.add_axes(rect)
+    lineplot(
+        df,
+        x="distance",
+        y="dr",
+        hue="category",
+        errorbar=None,
+        ax=ax,
+    )
+    ax.axhline(0, color="grey", ls="--")
+
+    return fig
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--mode", "-m", choices=["space", "ori", "space_ori", "compare", "eigvals"]
+        "--mode",
+        "-m",
+        choices=["space", "ori", "space_ori", "compare", "eigvals", "gaussian_space"],
     )
     parser.add_argument("--kind", "-k", choices=["space_ori", "ori_osi"])
     parser.add_argument("--wee", type=float, nargs="+")
@@ -451,6 +527,8 @@ def main():
     parser.add_argument("--kei", type=float, nargs="*", default=())
     parser.add_argument("--kie", type=float, nargs="*", default=())
     parser.add_argument("--kii", type=float, nargs="*", default=())
+    parser.add_argument("--se", type=float, default=40.0)
+    parser.add_argument("--si", type=float, default=40.0)
     parser.add_argument("--N-space", type=int, nargs="*", default=())
     parser.add_argument("--N-ori", type=int, default=0)
     parser.add_argument("--N-osi", type=int, default=0)
@@ -458,6 +536,8 @@ def main():
     parser.add_argument("--dh", type=float, default=1.0)
     parser.add_argument("--tau-i", type=float, default=0.5)
     parser.add_argument("--rtol", type=float, default=1e-5)
+    parser.add_argument("--max-t", type=float, default=100.0)
+    parser.add_argument("--space-extent", type=float, default=1000.0)
     parser.add_argument("--maxiter", type=int, default=100)
     parser.add_argument("--approx-order", type=int, default=3)
     parser.add_argument("--eps", type=float, default=1e-5)
@@ -467,6 +547,9 @@ def main():
     parser.add_argument("--out", "-o", type=str)
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG)
+    logging.getLogger("matplotlib").setLevel(logging.INFO)
 
     Ws = [
         torch.tensor(W).reshape(2, 2) * torch.tensor([1, -1])
@@ -535,7 +618,7 @@ def main():
             rlim=args.rlim,
             approx_order=args.approx_order,
         )
-    else:
+    elif args.mode == "eigvals":
         fig = plot_eigvals(
             Ws[0],
             kappas[0],
@@ -544,6 +627,22 @@ def main():
             N_osi=args.N_osi,
             tau_i=args.tau_i,
             eps=args.eps,
+        )
+    else:
+        fig = plot_gaussian_space_response(
+            Ws,
+            sigma=(args.se, args.si),
+            N_space=args.N_space,
+            N_ori=args.N_ori,
+            N_osi=args.N_osi,
+            dh=args.dh,
+            scale=args.scale,
+            tau_i=args.tau_i,
+            rtol=args.rtol,
+            max_t=args.max_t,
+            maxiter=args.maxiter,
+            space_extent=args.space_extent,
+            rlim=args.rlim,
         )
 
     if args.out:
